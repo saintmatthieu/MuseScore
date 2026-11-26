@@ -1314,6 +1314,71 @@ static void addTapToChord(const Notation& notation, ChordRest* cr)
 }
 
 //---------------------------------------------------------
+//   ornamentSecond
+//---------------------------------------------------------
+
+/**
+ The interval from `main` to the auxiliary note a second above (or below)
+ it, altered by `alteration` semitones from its natural: what an ornament's
+ accidental-mark makes of it.
+ */
+
+static OrnamentInterval ornamentSecond(const Note* main, bool above, int alteration)
+{
+    const int step = tpc2step(main->tpc());
+    const int natural = main->pitch() - static_cast<int>(tpc2alter(main->tpc()));
+    const int auxStep = (step + (above ? 1 : 6)) % 7;
+    int auxPitch = natural - step2pitch(step) + step2pitch(auxStep) + alteration;
+    if (above && auxStep < step) {
+        auxPitch += 12;
+    } else if (!above && auxStep > step) {
+        auxPitch -= 12;
+    }
+    switch (std::abs(auxPitch - main->pitch())) {
+    case 0: return OrnamentInterval(IntervalStep::SECOND, IntervalType::DIMINISHED);
+    case 1: return OrnamentInterval(IntervalStep::SECOND, IntervalType::MINOR);
+    case 2: return OrnamentInterval(IntervalStep::SECOND, IntervalType::MAJOR);
+    case 3: return OrnamentInterval(IntervalStep::SECOND, IntervalType::AUGMENTED);
+    default: return OrnamentInterval();
+    }
+}
+
+//---------------------------------------------------------
+//   addOrnamentAccidentals
+//---------------------------------------------------------
+
+/**
+ Alter the auxiliary notes of an ornament of `note` (or else of the chord's
+ top note) as the ornament's accidental-marks say (see
+ MusicXmlParserNotations::ornaments()).
+ */
+
+static void addOrnamentAccidentals(const Notation& notation, Ornament* ornament, ChordRest* cr, const Note* note)
+{
+    const Note* main = note ? note : (cr->isChord() ? toChord(cr)->upNote() : nullptr);
+    if (!main) {
+        return;
+    }
+    for (const bool above : { true, false }) {
+        const String mark = notation.attribute(above ? u"accidental-above" : u"accidental-below");
+        if (mark.empty()) {
+            continue;
+        }
+        const AccidentalType type = musicXmlString2accidentalType(mark, String());
+        if (type == AccidentalType::NONE) {
+            continue;
+        }
+        const OrnamentInterval interval
+            = ornamentSecond(main, above, static_cast<int>(Accidental::subtype2value(type)));
+        if (above) {
+            ornament->setIntervalAbove(interval);
+        } else {
+            ornament->setIntervalBelow(interval);
+        }
+    }
+}
+
+//---------------------------------------------------------
 //   addMordentToChord
 //---------------------------------------------------------
 
@@ -1321,7 +1386,7 @@ static void addTapToChord(const Notation& notation, ChordRest* cr)
  Add Mordent to Chord.
  */
 
-static void addMordentToChord(const Notation& notation, ChordRest* cr)
+static void addMordentToChord(const Notation& notation, ChordRest* cr, const Note* note)
 {
     const String name = notation.name();
     const String attrLong = notation.attribute(u"long");
@@ -1366,6 +1431,7 @@ static void addMordentToChord(const Notation& notation, ChordRest* cr)
         }
         mordent->setVisible(notation.visible());
         colorItem(mordent, Color::fromString(notation.attribute(u"color")));
+        addOrnamentAccidentals(notation, mordent, cr, note);
         cr->add(mordent);
     } else {
         LOGD("unknown ornament: name '%s' long '%s' approach '%s' departure '%s'",
@@ -1381,7 +1447,7 @@ static void addMordentToChord(const Notation& notation, ChordRest* cr)
  Add Turn to Chord.
  */
 
-static void addTurnToChord(const Notation& notation, ChordRest* cr)
+static void addTurnToChord(const Notation& notation, ChordRest* cr, const Note* note)
 {
     SymId turnSym = notation.symId();
     const String place = notation.attribute(u"placement");
@@ -1400,6 +1466,7 @@ static void addTurnToChord(const Notation& notation, ChordRest* cr)
     }
     turn->setVisible(notation.visible());
     colorItem(turn, Color::fromString(notation.attribute(u"color")));
+    addOrnamentAccidentals(notation, turn, cr, note);
     cr->add(turn);
 }
 
@@ -8641,6 +8708,11 @@ void MusicXmlParserNotations::articulations()
 void MusicXmlParserNotations::ornaments()
 {
     bool trillMark = false;
+    // The ornaments' auxiliary notes altered (accidental-mark): the ones
+    // read here.
+    const size_t firstOrnament = m_notations.size();
+    String accidentalAbove;
+    String accidentalBelow;
     // <trill-mark placement="above"/>
     while (m_e.readNextStartElement()) {
         SymId id { SymId::noSym };
@@ -8686,6 +8758,9 @@ void MusicXmlParserNotations::ornaments()
             notation.setVisible(m_visible);
             m_notations.push_back(notation);
             m_e.skipCurrentElement();  // skip but don't log
+        } else if (m_e.name() == "accidental-mark") {
+            const bool below = m_e.attribute("placement") == u"below";
+            (below ? accidentalBelow : accidentalAbove) = m_e.readText();
         } else {
             skipLogCurrElem();
         }
@@ -8697,6 +8772,15 @@ void MusicXmlParserNotations::ornaments()
         Notation ornament = Notation::notationWithAttributes(u"trill-mark", m_e.attributes(), u"ornaments", SymId::ornamentTrill);
         ornament.setVisible(m_visible);
         m_notations.push_back(ornament);
+    }
+
+    for (size_t i = firstOrnament; i < m_notations.size(); ++i) {
+        if (!accidentalAbove.empty()) {
+            m_notations[i].addAttribute(u"accidental-above", accidentalAbove);
+        }
+        if (!accidentalBelow.empty()) {
+            m_notations[i].addAttribute(u"accidental-below", accidentalBelow);
+        }
     }
 }
 
@@ -9513,13 +9597,13 @@ void MusicXmlParserNotations::addNotation(const Notation& notation, ChordRest* c
             const InferredTempoLineStack& lines = m_pass2.getInferredTempoLine();
             terminateInferredLine(std::vector<TextLineBase*>(lines.begin(), lines.end()), cr->tick(), cr->track());
         } else if (notation.parent() == u"ornaments") {
-            addTurnToChord(notation, cr);
+            addTurnToChord(notation, cr, note);
         } else {
             addArticulationToChord(notation, cr);
         }
     } else if (notation.parent() == u"ornaments") {
         if (notation.name() == u"mordent" || notation.name() == u"inverted-mordent") {
-            addMordentToChord(notation, cr);
+            addMordentToChord(notation, cr, note);
         } else if (notation.name() == u"other-ornament") {
             addOtherOrnamentToChord(notation, cr);
         }
